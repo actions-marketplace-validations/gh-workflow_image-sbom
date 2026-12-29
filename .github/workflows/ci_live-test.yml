@@ -10,17 +10,26 @@ name: "CI: live test"
 
 permissions:
   contents: read
-  id-token: write
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Run super-linter
+    uses: ./.github/workflows/CI_lint-super-linter.yml
+    permissions:
+      contents: read
+
   sbom-attestation:
     name: Build image and attest SBOM (${{ matrix.case }})
     runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +82,7 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -112,3 +121,32 @@ jobs:
           EXPECTED_IMAGES: ${{ matrix.expected-images }}
           EXPECTED_NON_RUNNABLE: ${{ matrix.expected-non-runnable }}
         run: scripts/verify-live-case.sh
+
+      - name: Test SBOM reader
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}@${{ steps.build.outputs.digest }}
+          EXPECTED_IMAGES: ${{ matrix.expected-images }}
+        run: |
+          set -euo pipefail
+          scripts/show-sbom.sh "${IMAGE}" --packages |
+            awk -F '\t' '$1 == "busybox" { found = 1 } END { exit !found }'
+          if [[ "${EXPECTED_IMAGES}" -gt 1 ]]; then
+            scripts/show-sbom.sh "${IMAGE}" --platform linux/arm64 --packages |
+              awk -F '\t' '$1 == "busybox" { found = 1 } END { exit !found }'
+          fi
+
+  required-status-checks:
+    name: "Required Status Checks" # do not change, used in ruleset "Required Status Checks"
+    if: ${{ always() }}
+    needs:
+      - lint
+      - sbom-attestation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check validation job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq --exit-status \
+            'all(.[]; .result == "success" or .result == "skipped")' \
+            <<< "$NEEDS"
